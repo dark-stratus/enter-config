@@ -61,6 +61,11 @@ async function requestJson(url, options, timeoutMs, attempts = 3) {
             if (!response.ok) {
                 const error = new Error(`HTTP ${response.status}${text ? `: ${text.slice(0, 300)}` : ""}`);
                 error.status = response.status;
+                error.apiErrorType = String(data?.error?.type || "");
+                error.apiErrorMessage = String(data?.error?.message || "");
+                error.apiErrorParams = data?.error?.params && typeof data.error.params === "object"
+                    ? data.error.params
+                    : {};
                 const retryAfter = Number(response.headers.get("retry-after"));
                 if (Number.isFinite(retryAfter)) error.retryAfterMs = retryAfter * 1000;
                 throw error;
@@ -79,6 +84,15 @@ async function requestJson(url, options, timeoutMs, attempts = 3) {
         }
     }
     throw lastError || new Error("Globalping request failed");
+}
+
+function isGlobalpingTargetPolicyRejection(error) {
+    if (Number(error?.status) !== 400) return false;
+    if (error?.apiErrorType && error.apiErrorType !== "validation_error") return false;
+
+    // Globalping puts this target-specific rejection in error.params.target.
+    // Do not infer a blacklist from a generic HTTP 400 or a free-form message.
+    return /blacklisted address or domain/i.test(String(error?.apiErrorParams?.target || ""));
 }
 
 export function chooseLteGateCities(probes, cityLimit = 3, preferEyeball = true) {
@@ -518,6 +532,9 @@ export async function runGlobalpingStrictFallback({
         unknownEndpoints: 0,
         providerUnknownEndpoints: 0,
         skippedEndpoints: 0,
+        policyRejectedEndpoints: 0,
+        maxPolicyRejectedEndpoints: Math.max(1, Math.min(10, Math.floor(targets.length * 0.05))),
+        policyExclusionLimitExceeded: false,
         budgetLimited: false,
         serviceAvailable: false,
         skippedReason: "",
@@ -700,6 +717,37 @@ export async function runGlobalpingStrictFallback({
                 break;
             }
         } catch (error) {
+            if (isGlobalpingTargetPolicyRejection(error)) {
+                const row = {
+                    verdict: "SKIPPED-POLICY",
+                    globalpingVerdict: "SKIPPED-POLICY",
+                    policySkipped: true,
+                    targetRejected: true,
+                    targetRejectionType: "blacklisted-address-or-domain",
+                    serviceFailure: false,
+                    error: "Globalping policy rejected this destination: target is a blacklisted address or domain",
+                    validReachedCities: 0,
+                    validCompletedCities: 0,
+                    cities: [],
+                    requiredDistinctCities,
+                    endpointKey: endpoint.key,
+                    transport: endpoint.transport,
+                };
+                endpointResults[endpoint.key] = row;
+                diagnostic.endpoints.push({ key: endpoint.key, ...row });
+                diagnostic.attemptedEndpoints += 1;
+                diagnostic.policyRejectedEndpoints += 1;
+                console.warn(
+                    `RUSSIA GLOBALPING FALLBACK ${index + 1}/${attemptCount}: ${endpoint.key} => SKIPPED-POLICY ` +
+                    "(Globalping does not permit this target; excluded from this generation)"
+                );
+                // This is a target-specific policy decision, not a provider outage.
+                // Continue with the remaining endpoints and never record it as a
+                // reachability failure or quarantine signal.
+                consecutiveProviderFailures = 0;
+                continue;
+            }
+
             const row = {
                 verdict: "UNKNOWN-GLOBALPING",
                 globalpingVerdict: "UNKNOWN-GLOBALPING",
@@ -748,15 +796,47 @@ export async function runGlobalpingStrictFallback({
             attemptCount,
         );
     }
+    const policyRejectedEndpoints = Object.values(endpointResults)
+        .filter(row => row.policySkipped === true).length;
+    diagnostic.policyRejectedEndpoints = policyRejectedEndpoints;
+    diagnostic.policyExclusionLimitExceeded =
+        policyRejectedEndpoints > diagnostic.maxPolicyRejectedEndpoints;
+
+    if (diagnostic.policyExclusionLimitExceeded) {
+        const reason =
+            `Globalping rejected ${policyRejectedEndpoints}/${targets.length} targets by policy, ` +
+            `exceeding the safe exclusion limit of ${diagnostic.maxPolicyRejectedEndpoints}; publication is blocked`;
+        for (const endpoint of targets) {
+            const row = endpointResults[endpoint.key];
+            if (row?.policySkipped !== true) continue;
+            const blockedRow = {
+                ...row,
+                verdict: "UNKNOWN-GLOBALPING",
+                globalpingVerdict: "SKIPPED-POLICY",
+                policySkipped: false,
+                policyRejected: true,
+                serviceFailure: true,
+                error: reason,
+            };
+            endpointResults[endpoint.key] = blockedRow;
+            const diagnosticIndex = diagnostic.endpoints.findIndex(item => item.key === endpoint.key);
+            if (diagnosticIndex >= 0) diagnostic.endpoints[diagnosticIndex] = { key: endpoint.key, ...blockedRow };
+        }
+        diagnostic.skippedReason = reason;
+    }
+
     diagnostic.unknownEndpoints = Object.values(endpointResults)
         .filter(row => row.verdict === "UNKNOWN-GLOBALPING" || row.verdict === "UNKNOWN-HYBRID").length;
     diagnostic.skippedEndpoints = Object.values(endpointResults)
-        .filter(row => row.budgetSkipped === true).length;
+        .filter(row => row.budgetSkipped === true || row.policySkipped === true).length;
     diagnostic.providerUnknownEndpoints = Object.values(endpointResults)
         .filter(row => row.serviceFailure === true).length;
     diagnostic.serviceAvailable = !providerFailureSeen && diagnostic.providerUnknownEndpoints === 0;
     if (diagnostic.unknownEndpoints > 0 && !diagnostic.skippedReason) {
         diagnostic.skippedReason = "Globalping returned incomplete evidence for one or more endpoints";
+    } else if (diagnostic.policyRejectedEndpoints > 0 && !diagnostic.skippedReason) {
+        diagnostic.skippedReason =
+            `${diagnostic.policyRejectedEndpoints} target(s) were excluded because Globalping blacklisted them`;
     }
     return { endpointResults, diagnostic };
 }

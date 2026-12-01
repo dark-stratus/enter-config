@@ -1,6 +1,6 @@
 // Central Russia reachability policy shared by preflight, gate and pool ranking.
 export const CHECKER_POLICY = Object.freeze({
-    algorithmVersion: 43,
+    algorithmVersion: 44,
     primaryNode: "ru1.node.check-host.net",
     defaultNodes: Object.freeze([
         "ru1.node.check-host.net",

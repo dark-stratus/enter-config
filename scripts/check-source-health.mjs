@@ -5170,6 +5170,7 @@ async function main() {
     let russiaGateFailures = 0;
     let russiaGatePending = 0;
     let russiaGateBudgetSkipped = 0;
+    let russiaGatePolicySkipped = 0;
 
     const cachedRussiaGate =
         persistentState?.russiaGate && typeof persistentState.russiaGate === "object"
@@ -5297,10 +5298,12 @@ async function main() {
             };
             const transport = getTransportType(getProtocol(group.representative.link || ""));
             const budgetSkipped = result.verdict === "SKIPPED-BUDGET" || result.budgetSkipped === true;
+            const policySkipped = result.verdict === "SKIPPED-POLICY" || result.policySkipped === true;
+            const exclusionSkipped = budgetSkipped || policySkipped;
             const passed = hybrid
                 ? result.verdict === "PASS-HYBRID"
                 : result.verdict === "PASS-GLOBALPING" && Number(result.validReachedCities) >= 2;
-            const unavailable = !budgetSkipped && (
+            const unavailable = !exclusionSkipped && (
                 result.verdict === "UNKNOWN-GLOBALPING" || result.verdict === "UNKNOWN-HYBRID"
             );
             const checkHostResult = checkHost || {
@@ -5318,21 +5321,24 @@ async function main() {
             };
             const reason = budgetSkipped
                 ? `Endpoint excluded from this generation because Globalping quota did not cover all candidates: ${result.error || "quota exhausted"}`
-                : passed && hybrid
-                    ? `Hybrid Russia Gate passed: ${Number(result.hybridVote?.positiveVotes) || 0}/3 positive votes (one Check-Host + two Globalping locations; 2/3 required)`
-                    : passed
-                        ? "Check-Host unavailable; Globalping fallback passed with at least 2/3 dynamic Russian locations"
-                        : unavailable
-                            ? `${hybrid ? "Hybrid Russia Gate" : "Globalping fallback"} is inconclusive: ${result.error || "not enough definitive provider results"}`
-                            : hybrid
-                                ? `Hybrid Russia Gate failed: ${Number(result.hybridVote?.positiveVotes) || 0}/3 positive votes (2/3 required)`
-                                : `Globalping fallback failed: ${Number(result.validReachedCities) || 0}/${Number(result.selectedLocationCount) || 3} Russian locations reached the endpoint (2/3 required)`;
+                : policySkipped
+                    ? `Endpoint excluded from this generation because Globalping does not permit this target: ${result.error || "target policy rejection"}`
+                    : passed && hybrid
+                        ? `Hybrid Russia Gate passed: ${Number(result.hybridVote?.positiveVotes) || 0}/3 positive votes (one Check-Host + two Globalping locations; 2/3 required)`
+                        : passed
+                            ? "Check-Host unavailable; Globalping fallback passed with at least 2/3 dynamic Russian locations"
+                            : unavailable
+                                ? `${hybrid ? "Hybrid Russia Gate" : "Globalping fallback"} is inconclusive: ${result.error || "not enough definitive provider results"}`
+                                : hybrid
+                                    ? `Hybrid Russia Gate failed: ${Number(result.hybridVote?.positiveVotes) || 0}/3 positive votes (2/3 required)`
+                                    : `Globalping fallback failed: ${Number(result.validReachedCities) || 0}/${Number(result.selectedLocationCount) || 3} Russian locations reached the endpoint (2/3 required)`;
             return {
                 required: true,
-                skipped: budgetSkipped,
+                skipped: exclusionSkipped,
                 gatePassed: passed,
-                gateSkipped: budgetSkipped,
+                gateSkipped: exclusionSkipped,
                 budgetSkipped,
+                policySkipped,
                 // A provider-side UNKNOWN is not a negative reachability result.
                 // Keep it pending so the coordinator can protect the active
                 // publication instead of quarantining a server on missing evidence.
@@ -5370,6 +5376,7 @@ async function main() {
         let coordinator;
         let globalpingFallback = null;
         let russiaBudgetSkippedEndpointGroups = 0;
+        let russiaPolicySkippedEndpointGroups = 0;
         if (useGlobalpingFallback) {
             globalpingFallback = await runStrictGlobalpingFallback(freshEndpointGroups);
             const outcomes = new Map();
@@ -5512,6 +5519,7 @@ async function main() {
             }
 
             if (probe?.budgetSkipped) russiaBudgetSkippedEndpointGroups += 1;
+            else if (probe?.policySkipped) russiaPolicySkippedEndpointGroups += 1;
             else russiaFreshEndpointChecks += 1;
             if (probe?.checkHost?.unavailable) russiaCheckHostUnavailable += 1;
             if (probe?.checkHost?.rateLimited) russiaCheckHostRateLimited += 1;
@@ -5524,6 +5532,8 @@ async function main() {
                 else if (memberProbe.gatePending) russiaGatePending += 1;
                 else if (memberProbe.budgetSkipped) {
                     russiaGateBudgetSkipped += 1;
+                } else if (memberProbe.policySkipped) {
+                    russiaGatePolicySkipped += 1;
                 } else {
                     russiaGateFailures += 1;
                 }
@@ -5542,28 +5552,31 @@ async function main() {
         console.log(
             `RUSSIA GATE COORDINATOR COMPLETE: checkedEndpoints=${russiaFreshEndpointChecks}/${russiaEndpointGroups.length}; ` +
             `excludedByQuota=${russiaBudgetSkippedEndpointGroups}; ` +
+            `excludedByTargetPolicy=${russiaPolicySkippedEndpointGroups}; ` +
             `inFlightMax=${CHECK_HOST_MAX_IN_FLIGHT}; elapsed=${Math.round(elapsedMs / 1000)}s; ` +
             `rate=${endpointRate.toFixed(2)}/s`
         );
 
         russiaGateDiagnostics.coverage = {
             candidates: requiredRussiaItems.length,
-            checked: Math.max(0, russiaGateChecked - russiaGateBudgetSkipped),
+            checked: Math.max(0, russiaGateChecked - russiaGateBudgetSkipped - russiaGatePolicySkipped),
             processed: russiaGateChecked,
             passed: russiaGatePassed,
             failed: russiaGateFailures,
             pending: russiaGatePending,
             excludedForBudget: russiaGateBudgetSkipped,
+            excludedForPolicy: russiaGatePolicySkipped,
             uniqueEndpoints: russiaEndpointGroups.length,
             freshEndpoints: russiaFreshEndpointChecks,
             excludedEndpointGroupsForBudget: russiaBudgetSkippedEndpointGroups,
+            excludedEndpointGroupsForPolicy: russiaPolicySkippedEndpointGroups,
             unrepresentedCandidates,
         };
         russiaGateDiagnostics.publicationAllowed = russiaGatePending === 0;
         russiaGateDiagnostics.publicationBlockReason = russiaGatePending > 0
             ? "Russia reachability could not be established for every candidate because one or more checker results are pending/unknown. The last committed config must remain active."
-            : russiaGateBudgetSkipped > 0
-                ? `${russiaGateBudgetSkipped} candidates were deliberately excluded because the known Globalping quota could not cover them; only positively verified candidates may be published.`
+            : russiaGateBudgetSkipped + russiaGatePolicySkipped > 0
+                ? `${russiaGateBudgetSkipped + russiaGatePolicySkipped} candidates were deliberately excluded (quota=${russiaGateBudgetSkipped}, target-policy=${russiaGatePolicySkipped}); only positively verified candidates may be published.`
                 : "All required candidates received a definitive Russia reachability verdict.";
         await fs.writeFile(
             RUSSIA_GATE_DIAGNOSTICS_FILE,
@@ -5572,10 +5585,10 @@ async function main() {
         );
 
         // Unknown is not equivalent to unreachable. Provider/service failures
-        // still stop publication and preserve the last committed pool. A known
-        // quota shortage is different: those untested candidates are explicitly
-        // excluded (not cached, not labelled unreachable), while only the
-        // candidates with complete positive evidence can enter this generation.
+        // still stop publication and preserve the last committed pool. Known
+        // quota shortages and explicit Globalping target-policy rejections are
+        // handled as deliberate exclusions: they are not cached or labelled
+        // unreachable, and only positively verified candidates enter the pool.
         if (russiaGatePending > 0) {
             const fallbackReason = String(globalpingFallback?.diagnostic?.skippedReason || "").trim();
             const details = fallbackReason ? ` Details: ${fallbackReason}.` : "";
@@ -5586,15 +5599,16 @@ async function main() {
         }
 
         if (!RUSSIA_GATE_USE_CACHE &&
-            russiaFreshEndpointChecks + russiaBudgetSkippedEndpointGroups !== russiaEndpointGroups.length) {
+            russiaFreshEndpointChecks + russiaBudgetSkippedEndpointGroups + russiaPolicySkippedEndpointGroups !== russiaEndpointGroups.length) {
             throw new Error(
                 `Russia gate did not produce an explicit result for every unique endpoint: ` +
-                `${russiaFreshEndpointChecks} checked + ${russiaBudgetSkippedEndpointGroups} quota-skipped / ${russiaEndpointGroups.length}`
+                `${russiaFreshEndpointChecks} checked + ${russiaBudgetSkippedEndpointGroups} quota-skipped + ` +
+                `${russiaPolicySkippedEndpointGroups} target-policy-skipped / ${russiaEndpointGroups.length}`
             );
         }
 
         for (const [fp, probe] of russiaProbeByFingerprint) {
-            if (probe?.checkedAt && !probe.fromCache && !probe.budgetSkipped) {
+            if (probe?.checkedAt && !probe.fromCache && !probe.budgetSkipped && !probe.policySkipped) {
                 cachedRussiaGate[fp] = {
                     ...probe,
                     gateAlgorithmVersion: RUSSIA_GATE_ALGORITHM_VERSION,
@@ -5654,14 +5668,16 @@ async function main() {
                 candidates: checked,
                 requiredCandidates: gateResults.filter(item => item.required).length,
                 allowedCandidates: gateResults.filter(item => item.required && item.gatePassed).length,
-                failedCandidates: gateResults.filter(item => item.required && !item.gatePassed && !item.gatePending && !item.probe?.budgetSkipped).length,
-                skippedCandidates: gateResults.filter(item => item.required && item.probe?.budgetSkipped).length,
+                failedCandidates: gateResults.filter(item => item.required && !item.gatePassed && !item.gatePending && !item.probe?.budgetSkipped && !item.probe?.policySkipped).length,
+                skippedCandidates: gateResults.filter(item => item.required && (item.probe?.budgetSkipped || item.probe?.policySkipped)).length,
+                budgetSkippedCandidates: gateResults.filter(item => item.required && item.probe?.budgetSkipped).length,
+                policySkippedCandidates: gateResults.filter(item => item.required && item.probe?.policySkipped).length,
                 pendingCandidates: gateResults.filter(item => item.required && item.gatePending).length,
                 coverageComplete: russiaGatePending === 0,
-                fullCandidateCoverage: russiaGatePending === 0 && russiaGateBudgetSkipped === 0,
+                fullCandidateCoverage: russiaGatePending === 0 && russiaGateBudgetSkipped === 0 && russiaGatePolicySkipped === 0,
                 checkerMode: russiaCheckerMode,
-                warning: russiaGateBudgetSkipped > 0
-                    ? `⚠️ ${russiaGateBudgetSkipped} candidates were excluded because the known Globalping quota did not cover them; only measured positive endpoints were retained.`
+                warning: russiaGateBudgetSkipped + russiaGatePolicySkipped > 0
+                    ? `⚠️ ${russiaGateBudgetSkipped + russiaGatePolicySkipped} candidates were deliberately excluded (quota=${russiaGateBudgetSkipped}, Globalping target policy=${russiaGatePolicySkipped}); only positively verified endpoints were retained.`
                     : useGlobalpingFallback
                         ? "⚠️ No Check-Host node passed preflight; Globalping 2/3 across three dynamic Russian locations was applied."
                         : useHybridChecker
@@ -5673,7 +5689,7 @@ async function main() {
                 nodeStats,
                 checkerPreflight: russiaPreflight,
                 cachedResults: gateResults.filter(item => {
-                    if (item.probe?.budgetSkipped) return false;
+                    if (item.probe?.budgetSkipped || item.probe?.policySkipped) return false;
                     const age = Date.now() - (Number(item.checkedAt) || 0);
                     return age >= 0 && age < RUSSIA_GATE_STATE_MAX_AGE_MS;
                 }).length,
@@ -5687,7 +5703,8 @@ async function main() {
 
         console.log(
             `RUSSIA GATE COMPLETE: ${russiaGatePassed} pass, ${russiaGateFailures} fail, ` +
-            `${russiaGateBudgetSkipped} excluded by quota, ${russiaGatePending} pending; ` +
+            `${russiaGateBudgetSkipped} excluded by quota, ` +
+            `${russiaGatePolicySkipped} excluded by target policy, ${russiaGatePending} pending; ` +
             `results written to ${path.relative(ROOT, RUSSIA_GATE_FILE)}`
         );
         return;
@@ -5726,10 +5743,11 @@ async function main() {
     russiaGateChecked = checked;
     russiaGatePassed = Number(gateReport?.allowedCandidates) || 0;
     russiaGateFailures = Number(gateReport?.failedCandidates) || 0;
-    russiaGateBudgetSkipped = Number(gateReport?.skippedCandidates) || 0;
+    russiaGateBudgetSkipped = Number(gateReport?.budgetSkippedCandidates ?? gateReport?.skippedCandidates) || 0;
+    russiaGatePolicySkipped = Number(gateReport?.policySkippedCandidates) || 0;
     russiaGatePending = Math.max(
         0,
-        Number(gateReport?.requiredCandidates) - russiaGatePassed - russiaGateFailures - russiaGateBudgetSkipped
+        Number(gateReport?.requiredCandidates) - russiaGatePassed - russiaGateFailures - russiaGateBudgetSkipped - russiaGatePolicySkipped
     );
 
     // Only candidates positively verified by the Russia gate proceed to their
@@ -5744,9 +5762,10 @@ async function main() {
             continue;
         }
 
-        // Quota-skipped endpoints are deliberately absent from this update,
-        // but they are not failed and must not enter failure history/quarantine.
-        if (probe?.budgetSkipped === true) continue;
+        // Quota-skipped and Globalping-policy-rejected endpoints are deliberately
+        // absent from this update; neither state is a reachability failure and
+        // neither belongs in failure history/quarantine.
+        if (probe?.budgetSkipped === true || probe?.policySkipped === true) continue;
 
         const sourceMeta = getCandidateMeta(fp) || null;
         const resolvedCountry =
@@ -6260,7 +6279,8 @@ async function main() {
             russiaGateFailures,
             russiaGatePending,
             russiaGateBudgetSkipped,
-            policy: "Russia Gate is shared by regular and LTE/whitelist candidates. With two or three operational Check-Host nodes it requires two positive Check-Host responses (2/2 or 2/3). With exactly one operational Check-Host node, it combines that node with two dynamic Russian Globalping locations and requires 2/3 total positive votes. With no operational Check-Host nodes, it uses Globalping 2/3 across three dynamic Russian locations. A known Globalping quota shortage excludes only the untested endpoints from the current generation; provider outages/inconclusive results still block publication and preserve the last committed pool. After Russia Gate, LTE/whitelist candidates undergo exact-link Xray validation (with a bounded Cloudflare download fallback) and no additional Globalping pass. Regular servers continue through the existing local TCP + Xray + HTTPS diagnostics + independent multi-provider speed + gaming pipeline."
+            russiaGatePolicySkipped,
+            policy: "Russia Gate is shared by regular and LTE/whitelist candidates. With two or three operational Check-Host nodes it requires two positive Check-Host responses (2/2 or 2/3). With exactly one operational Check-Host node, it combines that node with two dynamic Russian Globalping locations and requires 2/3 total positive votes. With no operational Check-Host nodes, it uses Globalping 2/3 across three dynamic Russian locations. Known Globalping quota shortages and explicit target-policy rejections are deliberate exclusions from the current generation, not reachability failures; provider outages and inconclusive results still block publication and preserve the last committed pool. Globalping target-policy exclusions are bounded to a small share of the fallback workset so a systemic rejection cannot publish a depleted pool. After Russia Gate, LTE/whitelist candidates undergo exact-link Xray validation (with a bounded Cloudflare download fallback) and no additional Globalping pass. Regular servers continue through the existing local TCP + Xray + HTTPS diagnostics + independent multi-provider speed + gaming pipeline."
         },
         gamingCriteria: {
             minKbps:
