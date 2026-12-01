@@ -215,6 +215,57 @@ export function classifyRussiaGlobalpingVotes(cityRows, requiredDistinctCities =
     };
 }
 
+/**
+ * Combine one Check-Host node and two independent Globalping city probes into
+ * a single 2-of-3 Russia Gate decision. Missing/invalid provider evidence is
+ * unknown, never silently counted as a negative vote.
+ */
+export function classifyRussiaHybridVotes(checkHostResult, cityRows) {
+    const checkHostRows = Array.isArray(checkHostResult?.results)
+        ? checkHostResult.results
+        : [];
+    let checkHostVote = "unknown";
+
+    if (checkHostRows.some(row => row?.reachable === true || row?.udpUsable === true)) {
+        checkHostVote = "positive";
+    } else if (
+        checkHostRows.length > 0 &&
+        !checkHostResult?.unavailable &&
+        checkHostRows.every(row => row && row.inconclusive !== true)
+    ) {
+        checkHostVote = "negative";
+    }
+
+    const globalpingVotes = (Array.isArray(cityRows) ? cityRows : []).map(row => {
+        if (!row?.validProbe || !row?.validCompleted) return "unknown";
+        return row.validReached ? "positive" : "negative";
+    });
+    while (globalpingVotes.length < 2) globalpingVotes.push("unknown");
+
+    const votes = [checkHostVote, ...globalpingVotes.slice(0, 2)];
+    const positiveVotes = votes.filter(vote => vote === "positive").length;
+    const negativeVotes = votes.filter(vote => vote === "negative").length;
+    const unknownVotes = votes.filter(vote => vote === "unknown").length;
+    const maxPossiblePositiveVotes = positiveVotes + unknownVotes;
+    const verdict = positiveVotes >= 2
+        ? "PASS-HYBRID"
+        : maxPossiblePositiveVotes < 2
+            ? "FAIL-HYBRID"
+            : "UNKNOWN-HYBRID";
+
+    return {
+        verdict,
+        votes,
+        checkHostVote,
+        globalpingVotes: globalpingVotes.slice(0, 2),
+        positiveVotes,
+        negativeVotes,
+        unknownVotes,
+        requiredPositiveVotes: 2,
+        totalVotes: 3,
+    };
+}
+
 function buildMeasurementOptions(host, port, transport = "tcp") {
     return {
         protocol: String(transport).toLowerCase() === "udp" ? "UDP" : "TCP",
@@ -422,12 +473,15 @@ export async function runGlobalpingStrictFallback({
     apiBase = "https://api.globalping.io/v1",
     token = "",
     reserveTests = 20,
+    cityLimit = 3,
+    hybridCheckHostVotes = false,
+    minCreateIntervalMs = 750,
     timeoutMs = 30000,
     pollMs = 700,
     mtrTimeoutSeconds = 12,
 } = {}) {
     const requiredDistinctCities = 2;
-    const normalizedCityLimit = 3;
+    const normalizedCityLimit = Math.max(2, Math.min(3, Number(cityLimit) || 3));
     const targets = [...new Map(
         (Array.isArray(endpoints) ? endpoints : [])
             .filter(endpoint => endpoint?.key && endpoint?.link)
@@ -435,23 +489,36 @@ export async function runGlobalpingStrictFallback({
                 key: String(endpoint.key),
                 link: String(endpoint.link),
                 transport: String(endpoint.transport || "tcp").toLowerCase() === "udp" ? "udp" : "tcp",
+                checkHost: endpoint.checkHost && typeof endpoint.checkHost === "object"
+                    ? endpoint.checkHost
+                    : null,
             }])
-    ).values()].sort((a, b) => a.key.localeCompare(b.key));
+    ).values()];
 
     const diagnostic = {
         generatedAt: new Date().toISOString(),
         provider: "globalping",
-        purpose: "2-of-3 fallback for unavailable Check-Host providers using dynamic Russian locations",
+        purpose: hybridCheckHostVotes
+            ? "2-of-3 hybrid Russia Gate: one Check-Host node plus two dynamic Russian Globalping locations"
+            : "2-of-3 Globalping fallback for unavailable Check-Host providers using dynamic Russian locations",
         enabled: Boolean(enabled),
+        voteMode: hybridCheckHostVotes ? "one-check-host-plus-two-globalping" : "three-globalping-locations",
         requiredDistinctCities,
+        requiredPositiveVotes: 2,
+        totalVotes: 3,
+        hybridCheckHostVotes: Boolean(hybridCheckHostVotes),
         selectedCities: [],
         cityCount: 0,
         requiredEndpoints: targets.length,
         availableEndpoints: null,
+        plannedEndpoints: 0,
         attemptedEndpoints: 0,
         passedEndpoints: 0,
         failedEndpoints: 0,
         unknownEndpoints: 0,
+        providerUnknownEndpoints: 0,
+        skippedEndpoints: 0,
+        budgetLimited: false,
         serviceAvailable: false,
         skippedReason: "",
         limits: null,
@@ -461,11 +528,35 @@ export async function runGlobalpingStrictFallback({
     const setUnknownForRemaining = (reason, fromIndex = 0) => {
         for (const endpoint of targets.slice(fromIndex)) {
             if (endpointResults[endpoint.key]) continue;
-            endpointResults[endpoint.key] = {
+            const row = {
                 verdict: "UNKNOWN-GLOBALPING",
+                globalpingVerdict: "UNKNOWN-GLOBALPING",
                 serviceFailure: true,
                 error: reason,
                 validReachedCities: 0,
+                cities: [],
+                requiredDistinctCities,
+                endpointKey: endpoint.key,
+            };
+            if (hybridCheckHostVotes) {
+                const hybrid = classifyRussiaHybridVotes(endpoint.checkHost, []);
+                row.hybridVote = hybrid;
+                row.checkHostVote = hybrid.checkHostVote;
+                row.verdict = hybrid.verdict;
+            }
+            endpointResults[endpoint.key] = row;
+        }
+    };
+    const setBudgetSkippedForRemaining = (reason, fromIndex = 0) => {
+        for (const endpoint of targets.slice(fromIndex)) {
+            if (endpointResults[endpoint.key]) continue;
+            endpointResults[endpoint.key] = {
+                verdict: "SKIPPED-BUDGET",
+                budgetSkipped: true,
+                serviceFailure: false,
+                error: reason,
+                validReachedCities: 0,
+                validCompletedCities: 0,
                 cities: [],
                 requiredDistinctCities,
                 endpointKey: endpoint.key,
@@ -512,7 +603,7 @@ export async function runGlobalpingStrictFallback({
             : "best-live-eyeball-plus-other-live-russian-locations";
     diagnostic.limits = limits;
     if (selectedCities.length !== normalizedCityLimit) {
-        diagnostic.skippedReason = `need-3-distinct-live-Russian-locations, found-${selectedCities.length}`;
+        diagnostic.skippedReason = `need-${normalizedCityLimit}-distinct-Russian-locations, found-${selectedCities.length}`;
         setUnknownForRemaining(diagnostic.skippedReason);
         diagnostic.unknownEndpoints = targets.length;
         return { endpointResults, diagnostic };
@@ -523,26 +614,31 @@ export async function runGlobalpingStrictFallback({
         ? Math.floor(Math.max(0, remaining - Math.max(0, Number(reserveTests) || 0)) / normalizedCityLimit)
         : 0;
     diagnostic.availableEndpoints = availableEndpoints;
-
-    // This is a strict publication gate, not a sampling exercise. A partial
-    // Globalping run cannot establish reachability for the whole candidate set;
-    // testing only the first N endpoints would systematically shrink the
-    // published pool when the primary Check-Host pair is unavailable. Require
-    // enough quota for every distinct endpoint before spending any measurements.
-    if (!Number.isFinite(remaining) || availableEndpoints < targets.length) {
-        diagnostic.skippedReason = Number.isFinite(remaining)
-            ? `Globalping budget covers ${availableEndpoints}/${targets.length} required endpoints; complete 3-location checks (2/3 positive quorum) are required, so no partial fallback was run`
-            : "Globalping budget unavailable or exhausted";
+    if (!Number.isFinite(remaining)) {
+        diagnostic.skippedReason = "Globalping budget unavailable; endpoint results cannot be safely scheduled";
         setUnknownForRemaining(diagnostic.skippedReason);
         diagnostic.unknownEndpoints = targets.length;
         return { endpointResults, diagnostic };
     }
 
-    const attemptCount = targets.length;
-    let serviceFailure = false;
+    const attemptCount = Math.min(targets.length, availableEndpoints);
+    diagnostic.plannedEndpoints = attemptCount;
+    diagnostic.budgetLimited = attemptCount < targets.length;
+    if (diagnostic.budgetLimited) {
+        diagnostic.skippedReason = `Globalping quota covers ${attemptCount}/${targets.length} endpoints at ${normalizedCityLimit} location(s) each; untested endpoints will be excluded from this generation`;
+    }
+
+    const createIntervalMs = Math.max(0, Number(minCreateIntervalMs) || 0);
+    let lastMeasurementStartedAt = 0;
+    let consecutiveProviderFailures = 0;
+    let providerFailureSeen = false;
     for (let index = 0; index < attemptCount; index += 1) {
         const endpoint = targets[index];
         try {
+            const waitMs = Math.max(0, createIntervalMs - (Date.now() - lastMeasurementStartedAt));
+            if (waitMs > 0) await sleep(waitMs);
+            lastMeasurementStartedAt = Date.now();
+
             const result = await runMeasurement(
                 apiBase,
                 token,
@@ -553,54 +649,114 @@ export async function runGlobalpingStrictFallback({
                 mtrTimeoutSeconds,
                 { transport: endpoint.transport, requiredDistinctCities, strictResultStatus: true },
             );
-            const row = { ...result, endpointKey: endpoint.key, transport: endpoint.transport };
+            const row = {
+                ...result,
+                globalpingVerdict: result.verdict,
+                endpointKey: endpoint.key,
+                transport: endpoint.transport,
+            };
+
+            if (hybridCheckHostVotes) {
+                const hybrid = classifyRussiaHybridVotes(endpoint.checkHost, result.cities);
+                row.hybridVote = hybrid;
+                row.checkHostVote = hybrid.checkHostVote;
+                row.verdict = hybrid.verdict;
+                row.serviceFailure = Boolean(result.serviceFailure);
+                row.error = hybrid.verdict === "UNKNOWN-HYBRID"
+                    ? `Hybrid Russia Gate has ${hybrid.positiveVotes}/3 positive votes and ${hybrid.unknownVotes} unknown vote(s)`
+                    : "";
+            }
+
             endpointResults[endpoint.key] = row;
             diagnostic.endpoints.push({ key: endpoint.key, ...row });
             diagnostic.attemptedEndpoints += 1;
-            if (row.verdict === "PASS-GLOBALPING") diagnostic.passedEndpoints += 1;
-            else if (row.verdict === "FAIL-GLOBALPING") diagnostic.failedEndpoints += 1;
-            else diagnostic.unknownEndpoints += 1;
+            if (row.verdict === "PASS-GLOBALPING" || row.verdict === "PASS-HYBRID") {
+                diagnostic.passedEndpoints += 1;
+            } else if (row.verdict === "FAIL-GLOBALPING" || row.verdict === "FAIL-HYBRID") {
+                diagnostic.failedEndpoints += 1;
+            } else {
+                diagnostic.unknownEndpoints += 1;
+            }
+            if (row.serviceFailure) {
+                diagnostic.providerUnknownEndpoints += 1;
+                providerFailureSeen = true;
+                consecutiveProviderFailures += 1;
+            } else {
+                consecutiveProviderFailures = 0;
+            }
 
             console.log(
                 `RUSSIA GLOBALPING FALLBACK ${index + 1}/${attemptCount}: ${endpoint.key} => ${row.verdict} ` +
-                `(${row.validReachedCities || 0}/${normalizedCityLimit}; quorum ${requiredDistinctCities})`
+                `(${row.validReachedCities || 0}/${normalizedCityLimit} Globalping; ` +
+                `${hybridCheckHostVotes ? `${row.hybridVote?.positiveVotes || 0}/3 total` : `quorum ${requiredDistinctCities}`})`
             );
-            if (row.serviceFailure || row.verdict === "UNKNOWN-GLOBALPING") {
-                serviceFailure = true;
-                setUnknownForRemaining("Globalping service became unavailable during fallback", index + 1);
+
+            // A single inconclusive endpoint is not proof that Globalping is
+            // globally down. Continue checking other endpoints; stop only
+            // after repeated consecutive provider-side failures to avoid
+            // wasting the remaining API budget during an outage.
+            if (consecutiveProviderFailures >= 3) {
+                setUnknownForRemaining("Globalping returned incomplete results for three consecutive endpoints", index + 1);
                 break;
             }
         } catch (error) {
-            serviceFailure = true;
             const row = {
                 verdict: "UNKNOWN-GLOBALPING",
+                globalpingVerdict: "UNKNOWN-GLOBALPING",
                 serviceFailure: true,
                 error: error?.message || String(error),
                 validReachedCities: 0,
+                validCompletedCities: 0,
                 cities: [],
                 requiredDistinctCities,
                 endpointKey: endpoint.key,
                 transport: endpoint.transport,
             };
+            if (hybridCheckHostVotes) {
+                const hybrid = classifyRussiaHybridVotes(endpoint.checkHost, []);
+                row.hybridVote = hybrid;
+                row.checkHostVote = hybrid.checkHostVote;
+                row.verdict = hybrid.verdict;
+            }
             endpointResults[endpoint.key] = row;
             diagnostic.endpoints.push({ key: endpoint.key, ...row });
             diagnostic.attemptedEndpoints += 1;
             diagnostic.unknownEndpoints += 1;
-            setUnknownForRemaining("Globalping service became unavailable during fallback", index + 1);
-            break;
+            diagnostic.providerUnknownEndpoints += 1;
+            providerFailureSeen = true;
+            consecutiveProviderFailures += 1;
+            console.warn(`RUSSIA GLOBALPING FALLBACK ${index + 1}/${attemptCount}: ${endpoint.key} => UNKNOWN (${row.error})`);
+
+            const status = Number(error?.status || 0);
+            if (status === 401 || status === 403 || status === 429 || consecutiveProviderFailures >= 3) {
+                setUnknownForRemaining(
+                    status === 429
+                        ? "Globalping API rate limit was reached during fallback"
+                        : status === 401 || status === 403
+                            ? `Globalping API authorization failed (HTTP ${status})`
+                            : "Globalping failed for three consecutive endpoints",
+                    index + 1,
+                );
+                break;
+            }
         }
     }
 
-    if (attemptCount < targets.length) {
-        setUnknownForRemaining("Globalping hourly quota reserved or exhausted", attemptCount);
+    if (diagnostic.budgetLimited) {
+        setBudgetSkippedForRemaining(
+            `Not tested: Globalping hourly quota reserved; capacity was ${attemptCount}/${targets.length} endpoints`,
+            attemptCount,
+        );
     }
     diagnostic.unknownEndpoints = Object.values(endpointResults)
-        .filter(row => row.verdict === "UNKNOWN-GLOBALPING").length;
-    diagnostic.serviceAvailable = !serviceFailure && diagnostic.unknownEndpoints === 0;
+        .filter(row => row.verdict === "UNKNOWN-GLOBALPING" || row.verdict === "UNKNOWN-HYBRID").length;
+    diagnostic.skippedEndpoints = Object.values(endpointResults)
+        .filter(row => row.budgetSkipped === true).length;
+    diagnostic.providerUnknownEndpoints = Object.values(endpointResults)
+        .filter(row => row.serviceFailure === true).length;
+    diagnostic.serviceAvailable = !providerFailureSeen && diagnostic.providerUnknownEndpoints === 0;
     if (diagnostic.unknownEndpoints > 0 && !diagnostic.skippedReason) {
-        diagnostic.skippedReason = serviceFailure
-            ? "Globalping service unavailable during fallback"
-            : "Globalping quota did not cover every required endpoint";
+        diagnostic.skippedReason = "Globalping returned incomplete evidence for one or more endpoints";
     }
     return { endpointResults, diagnostic };
 }

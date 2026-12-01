@@ -1,13 +1,16 @@
 // Central Russia reachability policy shared by preflight, gate and pool ranking.
 export const CHECKER_POLICY = Object.freeze({
-    algorithmVersion: 42,
+    algorithmVersion: 43,
     primaryNode: "ru1.node.check-host.net",
     defaultNodes: Object.freeze([
         "ru1.node.check-host.net",
         "ru2.node.check-host.net",
         "ru3.node.check-host.net",
     ]),
-    minimumAvailableNodes: 2,
+    // One healthy Check-Host node is still useful evidence. In that case the
+    // Russia Gate combines it with two independent Globalping locations and
+    // applies one shared 2-of-3 positive quorum.
+    minimumAvailableNodes: 1,
     defaultQuorum: 2,
 });
 
