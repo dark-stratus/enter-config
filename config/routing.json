@@ -3,6 +3,12 @@
   "rules": [
     {
       "type": "field",
+      "network": "udp",
+      "port": "443",
+      "outboundTag": "block"
+    },
+    {
+      "type": "field",
       "ip": [
         "8.8.8.8"
       ],

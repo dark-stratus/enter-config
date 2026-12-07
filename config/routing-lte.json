@@ -3,6 +3,12 @@
   "domainStrategy": "AsIs",
   "rules": [
     {
+      "type": "field",
+      "network": "udp",
+      "port": "443",
+      "outboundTag": "block"
+    },
+    {
       "inboundTag": [
         "socks",
         "http",
