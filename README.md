@@ -1,31 +1,33 @@
 # VPN source report
 
-Последнее обновление: 2026-12-06T18:41:35.717Z
+Последнее обновление: 2026-12-07T09:16:33.636Z
 
 Статистика **по каждому источнику отдельно**: **взяли → живы → в итоговом пуле**.
 
-🧠 Из памяти предыдущего пула сохранено: **356** серверов.
+🧠 Из памяти предыдущего пула сохранено: **130** серверов.
 
 ## Источники
 
 | Секрет | Источник | Слот | Взяли | Живы | В итоговом пуле | Состояние |
 |---|---|---:|---:|---:|---:|---|
-| **SOURCE_URL16_2** | keylineservices.top/_0SC3ltN5CB_StcZBtzHR4Vg_5QrjjFR | 2 | 7 | 0 | 0 | ⚠️ |
+| **SOURCE_URL16_2** | keylineservices.top/_0SC3ltN5CB_StcZBtzHR4Vg_5QrjjFR | 2 | 2 | 0 | 0 | ⚠️ |
 | **SOURCE_URL9_4** | keylineservices.top/hq6Fk_tyij5kg2Xhb67t8kCrfrigjug1 | 4 | 2 | 0 | 0 | ⚠️ |
 | **SOURCE_URL5_6** | keylineservices.top/C7xwkp_3uLj0mcXO1b6D6BBojSvCOvpH | 6 | 2 | 0 | 0 | ⚠️ |
-| **SOURCE_URL_9** | zieng2/wl — vless_universal.txt | 9 | 96 | 25 | 25 | ✅ |
-| **SOURCE_URL_10** | igareck/vpn-configs-for-russia — WHITE-CIDR-RU-all.txt | 10 | 201 | 99 | 99 | ✅ |
-| **SOURCE_URL_11** | igareck/vpn-configs-for-russia — WHITE-SNI-RU-all.txt | 11 | 43 | 6 | 6 | ✅ |
+| **SOURCE_URL_9** | zieng2/wl — vless_universal.txt | 9 | 98 | 36 | 36 | ✅ |
+| **SOURCE_URL_10** | igareck/vpn-configs-for-russia — WHITE-CIDR-RU-all.txt | 10 | 297 | 58 | 58 | ✅ |
+| **SOURCE_URL_11** | igareck/vpn-configs-for-russia — WHITE-SNI-RU-all.txt | 11 | 37 | 20 | 20 | ✅ |
 
 ## 🇷🇺 Russia Gate
 
-**Режим:** Globalping 2/3.
-**Предупреждение:** ⚠️ No Check-Host node passed preflight; Globalping 2/3 across three dynamic Russian locations was applied.
-Кандидатов в обработке: **357**; прошли: **229**; не прошли проверку: **128**; исключены из-за квоты: **0**; pending: **0**.
+**Режим:** Check-Host 2/3.
+**Предупреждение:** Check-Host quorum 2/3 passed preflight; Globalping 2/3 was used for endpoint-level uncertainty.
+Кандидатов в обработке: **420**; прошли: **352**; не прошли проверку: **68**; исключены из-за квоты: **0**; pending: **0**.
 
 | Russian checker | Проверок | Reachable | Inconclusive | Timeout | 429 | Другие ошибки |
 |---|---:|---:|---:|---:|---:|---:|
-| — | 0 | 0 | 0 | 0 | 0 | 0 |
+| ru1.node.check-host.net | 137 | 99 | 6 | 31 | 0 | 1 |
+| ru2.node.check-host.net | 137 | 120 | 6 | 10 | 0 | 1 |
+| ru3.node.check-host.net | 137 | 98 | 7 | 29 | 0 | 3 |
 
 ## Правила слотов
 
