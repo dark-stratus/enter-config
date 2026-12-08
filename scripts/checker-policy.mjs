@@ -1,18 +1,52 @@
 // Central Russia reachability policy shared by preflight, gate and pool ranking.
 export const CHECKER_POLICY = Object.freeze({
-    algorithmVersion: 44,
+    algorithmVersion: 45,
     primaryNode: "ru1.node.check-host.net",
+    // These are the only Check-Host Russia nodes supported by the policy.
+    // The runtime uses /nodes/hosts to determine which of them are published
+    // right now; nodes are not assumed to be online merely because they exist here.
+    candidateNodes: Object.freeze([
+        "ru1.node.check-host.net",
+        "ru2.node.check-host.net",
+        "ru3.node.check-host.net",
+        "ru4.node.check-host.net",
+        "ru5.node.check-host.net",
+    ]),
+    // Safe compatibility fallback if Check-Host's node inventory endpoint is
+    // temporarily unavailable. New ru4/ru5 nodes are used only when discovered.
     defaultNodes: Object.freeze([
         "ru1.node.check-host.net",
         "ru2.node.check-host.net",
         "ru3.node.check-host.net",
     ]),
-    // One healthy Check-Host node is still useful evidence. In that case the
-    // Russia Gate combines it with two independent Globalping locations and
-    // applies one shared 2-of-3 positive quorum.
     minimumAvailableNodes: 1,
     defaultQuorum: 2,
+    expandedQuorum: 3,
 });
+
+export function getCheckHostQuorum(nodeCount) {
+    const count = Math.max(0, Math.floor(Number(nodeCount) || 0));
+    if (count >= 4) return CHECKER_POLICY.expandedQuorum;
+    if (count >= 2) return CHECKER_POLICY.defaultQuorum;
+    if (count === 1) return 1;
+    return 0;
+}
+
+/**
+ * Returns published Russian checker IDs from Check-Host /nodes/hosts.
+ * null means malformed inventory; [] is a valid response with no known
+ * supported Russian checker currently published.
+ */
+export function selectPublishedCheckHostNodes(payload) {
+    const inventory = payload?.nodes;
+    if (!inventory || typeof inventory !== "object" || Array.isArray(inventory)) return null;
+    const published = new Set(Object.keys(inventory).map(value => String(value).trim().toLowerCase()));
+    return CHECKER_POLICY.candidateNodes.filter(node => {
+        if (!published.has(node)) return false;
+        const location = inventory[node]?.location;
+        return !Array.isArray(location) || !location[0] || String(location[0]).toLowerCase() === "ru";
+    });
+}
 
 export function isCheckHostPositive(result, transport = "tcp") {
     if (!result || typeof result !== "object") return false;

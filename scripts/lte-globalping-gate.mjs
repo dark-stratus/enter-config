@@ -216,14 +216,23 @@ export function classifyRussiaGlobalpingVotes(cityRows, requiredDistinctCities =
         rows.map(row => normalizeLocationName(row?.requestedCity || row?.city)).filter(Boolean)
     ).size;
     const rows = Array.isArray(cityRows) ? cityRows : [];
+    const requestedCities = uniqueCount(rows);
     const validReachedCities = uniqueCount(rows.filter(row => row?.validReached));
     const validCompletedCities = uniqueCount(rows.filter(row => row?.validCompleted));
-    const serviceFailure = validCompletedCities < requiredDistinctCities;
+    const unresolvedCities = Math.max(0, requestedCities - validCompletedCities);
+    const maximumPossibleReachedCities = validReachedCities + unresolvedCities;
+    const enoughPositiveVotes = validReachedCities >= requiredDistinctCities;
+    // Missing probes are not negative votes. A negative verdict is final only
+    // when even every unresolved requested location succeeding cannot meet quorum.
+    const serviceFailure = !enoughPositiveVotes && maximumPossibleReachedCities >= requiredDistinctCities;
     return {
+        requestedCities,
         validReachedCities,
         validCompletedCities,
+        unresolvedCities,
+        maximumPossibleReachedCities,
         serviceFailure,
-        verdict: validReachedCities >= requiredDistinctCities
+        verdict: enoughPositiveVotes
             ? "PASS-GLOBALPING"
             : serviceFailure ? "UNKNOWN-GLOBALPING" : "FAIL-GLOBALPING",
     };
@@ -462,9 +471,16 @@ async function runMeasurement(
     });
 
     // One missing location must not invalidate two independent positive votes.
-    // Fewer than two definitive votes is provider uncertainty, not a failure.
+    // Missing locations remain unknown until they can no longer satisfy quorum.
     const quorum = classifyRussiaGlobalpingVotes(cityRows, requiredDistinctCities);
-    const { validReachedCities, validCompletedCities, serviceFailure, verdict } = quorum;
+    const {
+        validReachedCities,
+        validCompletedCities,
+        unresolvedCities,
+        maximumPossibleReachedCities,
+        serviceFailure,
+        verdict,
+    } = quorum;
     return {
         verdict,
         measurementId,
@@ -472,11 +488,13 @@ async function runMeasurement(
         reachedCities: cityRows.filter(row => row.reachedTarget).length,
         validReachedCities,
         validCompletedCities,
+        unresolvedCities,
+        maximumPossibleReachedCities,
         requiredDistinctCities,
         selectedLocationCount: cities.length,
         serviceFailure,
         error: serviceFailure
-            ? `Globalping returned only ${validCompletedCities}/${cities.length} definitive Russian location results; 2 are required`
+            ? `Globalping returned ${validReachedCities}/${requiredDistinctCities} positive Russian location votes; ${unresolvedCities} location(s) remain unresolved (maximum possible: ${maximumPossibleReachedCities})`
             : "",
     };
 }

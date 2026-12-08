@@ -24,6 +24,8 @@ import {
 } from "./country-catalog.mjs";
 import {
     CHECKER_POLICY,
+    getCheckHostQuorum,
+    selectPublishedCheckHostNodes,
     getPrimaryCheckerEvidence,
 } from "./checker-policy.mjs";
 
@@ -204,10 +206,10 @@ const REQUEST_RETRIES =
 const CHECK_HOST_API_BASE =
     process.env.HEALTHCHECK_RUSSIA_CHECK_HOST_API_BASE ||
     "https://check-host.net";
-// Candidate checker inventory. Preflight selects every operational node; the
-// publication rule is a fixed positive quorum of two, independent of whether
-// two or all three Check-Host nodes are currently available.
-const CHECK_HOST_RUSSIA_NODES = [...CHECKER_POLICY.defaultNodes];
+// Supported checker IDs. Runtime intersects this candidate set with the
+// currently published /nodes/hosts inventory before running preflight. Four
+// or five published nodes use a 3-vote quorum; smaller sets keep legacy rules.
+const CHECK_HOST_RUSSIA_NODES = [...CHECKER_POLICY.candidateNodes];
 let ACTIVE_CHECK_HOST_RUSSIA_NODES = [...CHECK_HOST_RUSSIA_NODES];
 const CHECK_HOST_GATE_QUORUM = CHECKER_POLICY.defaultQuorum;
 let ACTIVE_CHECK_HOST_GATE_QUORUM = CHECK_HOST_GATE_QUORUM;
@@ -242,6 +244,8 @@ const RUSSIA_CHECKER_LOCATION_DEFAULTS = {
     // Location is diagnostic-only; leave unknown until the provider publishes
     // a stable mapping for ru3 rather than guessing its geography.
     "ru3.node.check-host.net": { city: "Unknown", cityGroup: "other" },
+    "ru4.node.check-host.net": { city: "Unknown", cityGroup: "other" },
+    "ru5.node.check-host.net": { city: "Unknown", cityGroup: "other" },
 };
 const RUSSIA_GATE_CANARY_COUNT = Math.max(6, Math.min(12,
     Number(process.env.HEALTHCHECK_RUSSIA_CANARY_COUNT) || 8
@@ -932,20 +936,37 @@ function parseCheckHostNode(raw, node, transport = "tcp") {
 }
 
 async function resolveRussianCheckHostNodes() {
-    const configured = [...new Set(CHECK_HOST_RUSSIA_NODES
-        .map(value => String(value).trim())
+    const supportedNodes = [...new Set(CHECK_HOST_RUSSIA_NODES
+        .map(value => String(value).trim().toLowerCase())
         .filter(Boolean))];
-
-    if (configured.length < CHECKER_POLICY.minimumAvailableNodes) {
-        throw new Error(
-            `Check-Host checker inventory is too small: need at least ${CHECKER_POLICY.minimumAvailableNodes}, found ${configured.length}`
-        );
+    const explicitOverride = String(process.env.HEALTHCHECK_RUSSIA_CHECK_HOST_NODES || "").trim();
+    if (explicitOverride) {
+        const requested = new Set(explicitOverride.split(/[,:;\s]+/u).map(value => value.trim().toLowerCase()).filter(Boolean));
+        const configured = supportedNodes.filter(node => requested.has(node));
+        if (configured.length) return configured;
+        throw new Error("HEALTHCHECK_RUSSIA_CHECK_HOST_NODES does not contain any supported ru1–ru5 checker");
     }
 
-    // Keep the checker inventory deterministic and avoid /nodes/hosts here:
-    // that discovery endpoint has its own rate limit. Actual availability is
-    // established by the canary preflight below.
-    return configured;
+    try {
+        // /nodes/hosts is the provider's published inventory. It is the only
+        // reliable way to distinguish a currently published ru4/ru5 checker
+        // from one that exists in our policy but is not online/published today.
+        const inventory = await requestJson(
+            `${CHECK_HOST_API_BASE}/nodes/hosts`,
+            { headers: { "user-agent": "enter-config-russia-inventory/1.0" } },
+            Math.max(5000, Math.min(10000, CHECK_HOST_RESULT_TIMEOUT_MS * 2))
+        );
+        const published = selectPublishedCheckHostNodes(inventory);
+        if (published === null) throw new Error("Check-Host /nodes/hosts returned an unexpected response shape");
+        console.log(`RUSSIA CHECK-HOST INVENTORY: ${published.length}/5 published: ${published.join(",") || "none"}`);
+        return published;
+    } catch (error) {
+        // Preserve the deployed three-node checker set during a temporary
+        // inventory API outage. The canary stage still verifies its operation.
+        const fallback = [...CHECKER_POLICY.defaultNodes];
+        console.warn(`RUSSIA CHECK-HOST INVENTORY FALLBACK: ${error?.message || error}; using ${fallback.join(",")}`);
+        return fallback;
+    }
 }
 
 function getRussiaCheckerLocation(node) {
@@ -1107,7 +1128,7 @@ function evaluateCheckHostPayload(payload, transport, nodes, requiredReachable =
         };
     }
 
-    if (unresolved.length > 0) {
+    if (positive.length + unresolved.length >= requiredReachable && unresolved.length > 0) {
         return { done: false, parsed };
     }
 
@@ -1309,9 +1330,34 @@ function buildRussiaCanaryNodeStats(configuredNodes, canaryOutcomes, canaryCount
 }
 
 async function checkHostProviderPreflight(items = []) {
-    const configured = [...CHECK_HOST_RUSSIA_NODES];
+    const configured = [...ACTIVE_CHECK_HOST_RUSSIA_NODES];
     const canaries = selectRussiaGateCanaryItems(items);
     const canaryOutcomes = new Array(canaries.length);
+
+    if (configured.length === 0) {
+        return {
+            nodeProbes: [],
+            canary: {
+                requested: RUSSIA_GATE_CANARY_COUNT,
+                selected: [],
+                reliable: false,
+                settledChecks: 0,
+                minSettledChecks: RUSSIA_GATE_CANARY_MIN_RESOLVED,
+                timeoutMs: RUSSIA_GATE_CANARY_TIMEOUT_MS,
+                nodeStats: [],
+                outcomes: [],
+            },
+            liveNodes: [],
+            selectedLiveNodes: [],
+            nodesTested: 0,
+            nodesUsable: 0,
+            nodesReachable: 0,
+            quorumRequired: 0,
+            quorumMet: false,
+            checkerMode: "unavailable",
+            selectionReason: "No Russian Check-Host checker is currently published; using Globalping fallback.",
+        };
+    }
 
     // A failed target response still proves that a checker itself is
     // operational. Run a small bounded number of canaries in parallel: the
@@ -1354,22 +1400,38 @@ async function checkHostProviderPreflight(items = []) {
     const canaryStats = buildRussiaCanaryNodeStats(configured, canaryOutcomes, canaries.length);
     const minimumResolved = RUSSIA_GATE_CANARY_MIN_RESOLVED;
     const operationalNodes = canaryStats.filter(row => row.resolved >= minimumResolved);
-    const quorumAvailable = canaries.length >= minimumResolved &&
-        operationalNodes.length >= CHECKER_POLICY.minimumAvailableNodes;
-    const selectedLiveNodes = quorumAvailable ? operationalNodes.map(row => row.node) : [];
-    const availableNodeQuorum = selectedLiveNodes.length >= 2
-        ? CHECK_HOST_GATE_QUORUM
-        : selectedLiveNodes.length === 1 ? 1 : 0;
-    const checkerMode = selectedLiveNodes.length >= 2
-        ? `quorum-${CHECK_HOST_GATE_QUORUM}-of-${selectedLiveNodes.length}`
-        : selectedLiveNodes.length === 1
-            ? "hybrid-1-checkhost-plus-2-globalping"
+    const requiredNodeQuorum = getCheckHostQuorum(configured.length);
+    const enoughCanaries = canaries.length >= minimumResolved;
+    const fullQuorumAvailable = enoughCanaries && operationalNodes.length >= requiredNodeQuorum;
+    // Preserve the legacy 1 Check-Host + 2 Globalping hybrid for small pools.
+    // The hybrid is intentionally disabled for 4/5 published checkers: those
+    // inventories require at least three operational checkers before use.
+    const hybridAvailable = enoughCanaries && configured.length <= 3 && operationalNodes.length === 1;
+    const quorumAvailable = fullQuorumAvailable || hybridAvailable;
+    // For four/five published nodes, retain the complete published set in
+    // every endpoint request so the decision is 3/4 or 3/5. For pools of three
+    // or fewer, keep the previous behaviour: test only canary-operational
+    // checkers, with the established one-checker + Globalping hybrid fallback.
+    const selectedLiveNodes = configured.length >= 4
+        ? fullQuorumAvailable ? [...configured] : []
+        : fullQuorumAvailable
+            ? operationalNodes.map(row => row.node)
+            : hybridAvailable ? [operationalNodes[0].node] : [];
+    const availableNodeQuorum = selectedLiveNodes.length === 1
+        ? 1
+        : selectedLiveNodes.length >= 2 ? requiredNodeQuorum : 0;
+    const checkerMode = selectedLiveNodes.length === 1
+        ? "hybrid-1-checkhost-plus-2-globalping"
+        : selectedLiveNodes.length > 1
+            ? `quorum-${availableNodeQuorum}-of-${selectedLiveNodes.length}`
             : "unavailable";
     const selectionReason = quorumAvailable
         ? selectedLiveNodes.length === 1
-            ? `1/${configured.length} Check-Host node returned enough definitive canary results; each endpoint will use one Check-Host vote plus two Globalping Russian-location votes (2/3 total).`
-            : `${selectedLiveNodes.length}/${configured.length} Check-Host nodes returned enough definitive canary results; endpoint quorum is ${CHECK_HOST_GATE_QUORUM}/${selectedLiveNodes.length}.`
-        : `Only ${operationalNodes.length}/${configured.length} Check-Host nodes passed the canary threshold (${canaryStats.map(row => `${row.node}=${row.resolved}/${canaries.length}`).join(", ")}); using Globalping fallback.`;
+            ? `1/${configured.length} published Check-Host node passed canary preflight; each endpoint will use one Check-Host vote plus two Globalping Russian-location votes (2/3 total).`
+            : configured.length >= 4
+                ? `${operationalNodes.length}/${configured.length} published Check-Host nodes passed canary preflight; every endpoint will be checked through all ${selectedLiveNodes.length} published nodes with quorum ${availableNodeQuorum}/${selectedLiveNodes.length}.`
+                : `${selectedLiveNodes.length}/${configured.length} published Check-Host nodes passed canary preflight and were selected for each endpoint with quorum ${availableNodeQuorum}/${selectedLiveNodes.length}.`
+        : `Only ${operationalNodes.length}/${configured.length} published Check-Host nodes passed the canary threshold; ${requiredNodeQuorum} are required (${canaryStats.map(row => `${row.node}=${row.resolved}/${canaries.length}`).join(", ")}); using Globalping fallback.`;
 
     return {
         nodeProbes: canaryStats.map(row => ({
@@ -1461,7 +1523,7 @@ async function runRussiaGateEndpointCoordinator(endpointGroups, { maxInFlight = 
         providersUnavailable: true,
         transport: getTransportType(getProtocol(group.representative.link || "")),
         primaryChecker: {
-            node: CHECKER_POLICY.primaryNode,
+            node: ACTIVE_CHECK_HOST_RUSSIA_NODES[0] || CHECKER_POLICY.primaryNode,
             positive: false,
             status: "not-tested",
             reachable: false,
@@ -1482,7 +1544,7 @@ async function runRussiaGateEndpointCoordinator(endpointGroups, { maxInFlight = 
 
     const shouldRecheckTwoOfTwo = evaluation => {
         if (!evaluation?.done || !evaluation.result?.results) return false;
-        if (ACTIVE_CHECK_HOST_GATE_QUORUM !== 2) return false;
+        if (ACTIVE_CHECK_HOST_GATE_QUORUM !== 2 || ACTIVE_CHECK_HOST_RUSSIA_NODES.length > 3) return false;
         const rows = Array.isArray(evaluation.result.results) ? evaluation.result.results : [];
         const positive = rows.filter(row => entryTransportIsPositive(row));
         const definitive = rows.filter(row => !row?.inconclusive);
@@ -5181,10 +5243,11 @@ async function main() {
         ACTIVE_CHECK_HOST_RUSSIA_NODES = await resolveRussianCheckHostNodes();
         const requiredRussiaItems = [...managedItems];
 
-        // Select the live Check-Host subset from canary evidence. Two or three
-        // operational nodes keep the existing Check-Host quorum. Exactly one
-        // operational node is combined with two Globalping locations (2/3).
-        // With no operational Check-Host nodes, use Globalping 2/3 by itself.
+        // Discover the published subset first. For four/five published nodes,
+        // require three operational canaries, then keep every published node
+        // in each endpoint request and require 3 positive votes. Three-node
+        // inventories keep their legacy 2/3 policy; one node is combined with
+        // two Globalping votes, and zero nodes use Globalping alone.
         const russiaPreflight = await checkHostProviderPreflight(requiredRussiaItems);
         const selectedLiveNodes = Array.isArray(russiaPreflight?.selectedLiveNodes)
             ? russiaPreflight.selectedLiveNodes
@@ -5192,14 +5255,12 @@ async function main() {
         const useGlobalpingFallback = selectedLiveNodes.length === 0;
         const useHybridChecker = selectedLiveNodes.length === 1;
         ACTIVE_CHECK_HOST_RUSSIA_NODES = [...selectedLiveNodes];
-        ACTIVE_CHECK_HOST_GATE_QUORUM = selectedLiveNodes.length >= 2
-            ? CHECK_HOST_GATE_QUORUM
-            : selectedLiveNodes.length === 1 ? 1 : 0;
+        ACTIVE_CHECK_HOST_GATE_QUORUM = Number(russiaPreflight.quorumRequired) || 0;
         const russiaCheckerMode = useGlobalpingFallback
             ? "globalping-fallback"
             : useHybridChecker
                 ? "checkhost-1-plus-globalping-2"
-                : `checkhost-${CHECK_HOST_GATE_QUORUM}-of-${ACTIVE_CHECK_HOST_RUSSIA_NODES.length}`;
+                : `checkhost-${ACTIVE_CHECK_HOST_GATE_QUORUM}-of-${ACTIVE_CHECK_HOST_RUSSIA_NODES.length}`;
 
         console.log(
             `RUSSIA CHECKER PREFLIGHT: ${russiaPreflight.nodesUsable ?? russiaPreflight.nodesReachable ?? 0}/${russiaPreflight.nodesTested} ` +
@@ -5241,7 +5302,7 @@ async function main() {
                 ? "Globalping 2/3"
                 : useHybridChecker
                     ? "Check-Host + Globalping 2/3 combined"
-                    : `Check-Host ${CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length}`}`
+                    : `Check-Host ${ACTIVE_CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length}`}`
         );
 
         const freshEndpointGroups = [];
@@ -5475,19 +5536,19 @@ async function main() {
                 : useHybridChecker
                     ? "One Check-Host node passed preflight; each endpoint uses a combined 2/3 vote from one Check-Host node and two Globalping Russian locations."
                     : globalpingFallback
-                        ? `Check-Host quorum ${CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length} passed preflight; Globalping 2/3 was used only for endpoint-level Check-Host uncertainty.`
-                        : `Check-Host quorum ${CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length} is required for each endpoint.`,
+                        ? `Check-Host quorum ${ACTIVE_CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length} passed preflight; Globalping 2/3 was used only for endpoint-level Check-Host uncertainty.`
+                        : `Check-Host quorum ${ACTIVE_CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length} is required for each endpoint.`,
             globalpingFallback: globalpingFallback?.diagnostic || null,
             configuredNodes: CHECK_HOST_RUSSIA_NODES,
             candidateCount: requiredRussiaItems.length,
             uniqueEndpointChecks: russiaEndpointGroups.length,
             dedupeSaved: Math.max(0, requiredRussiaItems.length - russiaEndpointGroups.length),
-            positiveReachabilityRequired: 2,
+            positiveReachabilityRequired: useHybridChecker || useGlobalpingFallback ? 2 : ACTIVE_CHECK_HOST_GATE_QUORUM,
             votePolicy: useHybridChecker
                 ? { requiredPositiveVotes: 2, totalVotes: 3, votes: ["check-host:1", "globalping:2"] }
                 : useGlobalpingFallback
                     ? { requiredPositiveVotes: 2, totalVotes: 3, votes: ["globalping:3"] }
-                    : { requiredPositiveVotes: CHECK_HOST_GATE_QUORUM, totalVotes: ACTIVE_CHECK_HOST_RUSSIA_NODES.length, votes: ["check-host"] },
+                    : { requiredPositiveVotes: ACTIVE_CHECK_HOST_GATE_QUORUM, totalVotes: ACTIVE_CHECK_HOST_RUSSIA_NODES.length, votes: ["check-host"] },
             selectedNodes: ACTIVE_CHECK_HOST_RUSSIA_NODES,
             nodeStats,
             checkerPreflight: russiaPreflight,
@@ -5683,8 +5744,8 @@ async function main() {
                         : useHybridChecker
                             ? "⚠️ One Check-Host node was combined with two Globalping Russian locations; the shared positive quorum is 2/3."
                             : globalpingFallback
-                                ? `Check-Host quorum ${CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length} passed preflight; Globalping 2/3 was used for endpoint-level uncertainty.`
-                                : `Accepted candidates passed Check-Host quorum ${CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length}.`,
+                                ? `Check-Host quorum ${ACTIVE_CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length} passed preflight; Globalping 2/3 was used for endpoint-level uncertainty.`
+                                : `Accepted candidates passed Check-Host quorum ${ACTIVE_CHECK_HOST_GATE_QUORUM}/${ACTIVE_CHECK_HOST_RUSSIA_NODES.length}.`,
                 globalpingFallback: globalpingFallback?.diagnostic || null,
                 nodeStats,
                 checkerPreflight: russiaPreflight,
@@ -6262,9 +6323,9 @@ async function main() {
                 ? gateReport.checkHostNodes
                 : CHECK_HOST_RUSSIA_NODES,
             primaryCheckHostNode: CHECKER_POLICY.primaryNode,
-            primaryCheckHostNodes: CHECKER_POLICY.defaultNodes,
+            primaryCheckHostNodes: CHECKER_POLICY.candidateNodes,
             countryRequiresPrimaryCheckHostPositive: false,
-            endpointQuorumPolicy: "With 2–3 operational Check-Host nodes: 2 positive responses (2/2 or 2/3). With exactly 1 operational Check-Host node: combined 2-of-3 from that node plus 2 dynamically selected Russian Globalping locations. With no operational Check-Host nodes: Globalping 2-of-3 across 3 dynamically selected Russian locations.",
+            endpointQuorumPolicy: "Discover currently published nodes from Check-Host /nodes/hosts. For 4–5 published nodes, check all and require 3 positive votes (3/4 or 3/5). For 2–3 published nodes, preserve the legacy 2-positive quorum. With exactly 1 operational node in an inventory of up to 3, combine one Check-Host vote and two dynamically selected Russian Globalping votes (2/3). With no usable Check-Host nodes, use Globalping 2/3 across 3 dynamically selected Russian locations.",
             checkHostTimeoutMs: CHECK_HOST_TIMEOUT_MS,
             checkHostPollingMs: CHECK_HOST_POLL_MS,
             checkHostMaxPollingMs: CHECK_HOST_MAX_POLL_MS,

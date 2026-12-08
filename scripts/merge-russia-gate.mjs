@@ -99,7 +99,7 @@ const report = {
   cachedResults: 0,
   checkHostNodes: nodes,
   configuredCheckHostNodes: [...new Set([
-    ...CHECKER_POLICY.defaultNodes,
+    ...CHECKER_POLICY.candidateNodes,
     ...String(process.env.HEALTHCHECK_RUSSIA_CHECK_HOST_NODES || "").split(/[,:;]+/).map(node => node.trim()).filter(Boolean),
   ])],
   primaryCheckerNode: CHECKER_POLICY.primaryNode,
