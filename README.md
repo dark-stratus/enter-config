@@ -1,10 +1,10 @@
 # VPN source report
 
-Последнее обновление: 2026-12-23T10:58:50.202Z
+Последнее обновление: 2026-12-24T03:47:51.321Z
 
 Статистика **по каждому источнику отдельно**: **взяли → живы → в итоговом пуле**.
 
-🧠 Из памяти предыдущего пула сохранено: **44** серверов.
+🧠 Из памяти предыдущего пула сохранено: **51** серверов.
 
 ## Источники
 
@@ -13,23 +13,23 @@
 | **SOURCE_URL16_2** | keylineservices.top/_0SC3ltN5CB_StcZBtzHR4Vg_5QrjjFR | 2 | 2 | 0 | 0 | ⚠️ |
 | **SOURCE_URL9_4** | keylineservices.top/hq6Fk_tyij5kg2Xhb67t8kCrfrigjug1 | 4 | 2 | 0 | 0 | ⚠️ |
 | **SOURCE_URL5_6** | keylineservices.top/C7xwkp_3uLj0mcXO1b6D6BBojSvCOvpH | 6 | 2 | 0 | 0 | ⚠️ |
-| **SOURCE_URL_9** | zieng2/wl — vless_universal.txt | 9 | 29 | 34 | 34 | ✅ |
-| **SOURCE_URL_10** | igareck/vpn-configs-for-russia — WHITE-CIDR-RU-all.txt | 10 | 49 | 17 | 17 | ✅ |
+| **SOURCE_URL_9** | zieng2/wl — vless_universal.txt | 9 | 31 | 38 | 38 | ✅ |
+| **SOURCE_URL_10** | igareck/vpn-configs-for-russia — WHITE-CIDR-RU-all.txt | 10 | 10 | 2 | 2 | ✅ |
 | **SOURCE_URL_11** | igareck/vpn-configs-for-russia — WHITE-SNI-RU-all.txt | 11 | 0 | 0 | 0 | ⚠️ |
 
 ## 🇷🇺 Russia Gate
 
 **Режим:** Check-Host 3/5.
 **Предупреждение:** Accepted candidates passed Check-Host quorum 3/5.
-Кандидатов в обработке: **88**; прошли: **67**; не прошли проверку: **21**; исключены из-за квоты: **0**; pending: **0**.
+Кандидатов в обработке: **62**; прошли: **62**; не прошли проверку: **0**; исключены из-за квоты: **0**; pending: **0**.
 
 | Russian checker | Проверок | Reachable | Inconclusive | Timeout | 429 | Другие ошибки |
 |---|---:|---:|---:|---:|---:|---:|
-| ru1.node.check-host.net | 26 | 9 | 3 | 13 | 0 | 1 |
-| ru2.node.check-host.net | 26 | 20 | 2 | 2 | 0 | 2 |
-| ru3.node.check-host.net | 26 | 11 | 3 | 10 | 0 | 2 |
-| ru4.node.check-host.net | 26 | 21 | 2 | 1 | 0 | 2 |
-| ru5.node.check-host.net | 26 | 20 | 2 | 2 | 0 | 2 |
+| ru1.node.check-host.net | 22 | 9 | 2 | 11 | 0 | 0 |
+| ru2.node.check-host.net | 22 | 20 | 2 | 0 | 0 | 0 |
+| ru3.node.check-host.net | 22 | 9 | 3 | 10 | 0 | 0 |
+| ru4.node.check-host.net | 22 | 20 | 2 | 0 | 0 | 0 |
+| ru5.node.check-host.net | 22 | 20 | 2 | 0 | 0 | 0 |
 
 ## Правила слотов
 
