@@ -547,6 +547,7 @@ jobs:
           HEALTHCHECK_RUSSIA_ACTIVE_WINDOW: 24
           HEALTHCHECK_RUSSIA_GATE_USE_CACHE: 0
           HEALTHCHECK_RUSSIA_GATE_STATE_MAX_AGE_MS: 21600000
+          HEALTHCHECK_RUSSIA_GATE_STATE_MAX_ENTRIES: 5000
           HEALTHCHECK_GLOBALPING_API_TOKEN: ${{ secrets.GLOBALPING_API_TOKEN }}
           HEALTHCHECK_GLOBALPING_RUSSIA_RESERVE_TESTS: 20
           HEALTHCHECK_GLOBALPING_TIMEOUT_MS: 30000
@@ -770,6 +771,23 @@ jobs:
           done
           git rm -r --cached --ignore-unmatch -- .source-cache >/dev/null 2>&1 || true
           git rm --cached --ignore-unmatch -- SOURCE-UPDATER.md >/dev/null 2>&1 || true
+
+      - name: Compact and validate persisted Russia Gate state
+        if: ${{ steps.health.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/russia-gate-state.mjs config/.source-state.json
+
+          if [[ -f config/.source-state.json ]]; then
+            state_bytes="$(stat -c '%s' config/.source-state.json)"
+            max_state_bytes="$((50 * 1024 * 1024))"
+            if (( state_bytes > max_state_bytes )); then
+              echo "::error::config/.source-state.json is ${state_bytes} bytes after compaction; refusing to create a commit with an oversized state file."
+              exit 1
+            fi
+            echo "Persisted source state size: ${state_bytes} bytes (limit: ${max_state_bytes})."
+          fi
 
       - name: Commit generated VPN configs
         if: ${{ steps.health.outcome == 'success' }}
