@@ -28,6 +28,7 @@ import {
     selectPublishedCheckHostNodes,
     getPrimaryCheckerEvidence,
 } from "./checker-policy.mjs";
+import { pruneRussiaGateState } from "./russia-gate-state.mjs";
 
 const SOURCE_REGISTRY = {
     15: "igareck/vpn-configs-for-russia — BLACK_VLESS_RUS_mobile.txt (TOP mobile VLESS)",
@@ -5691,11 +5692,22 @@ async function main() {
             }
         }
 
-        const nextState = {
-            ...persistentState,
-            russiaGate: cachedRussiaGate,
-        };
+        const { state: nextState, beforeCount, retainedCount, removedExpired, removedInvalid, removedOverflow } =
+            pruneRussiaGateState(
+                {
+                    ...persistentState,
+                    russiaGate: cachedRussiaGate,
+                },
+                {
+                    now: Date.now(),
+                    maxAgeMs: RUSSIA_GATE_STATE_MAX_AGE_MS,
+                },
+            );
         await fs.writeFile(HEALTH_STATE_FILE, `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
+        console.log(
+            `RUSSIA GATE STATE RETENTION: ${beforeCount} -> ${retainedCount} entries; ` +
+            `${removedExpired} expired, ${removedInvalid} invalid, ${removedOverflow} over limit.`,
+        );
 
         const gateResults = managedItems.map(item => {
             const fp = fingerprintLink(item.link || "");

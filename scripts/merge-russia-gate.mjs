@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { CHECKER_POLICY } from "./checker-policy.mjs";
+import { pruneRussiaGateState } from "./russia-gate-state.mjs";
 
 const ROOT = process.cwd();
 const candidatesFile = process.env.HEALTH_CANDIDATES_FILE || path.join(ROOT, "config", "source-health-candidates.json");
@@ -84,7 +85,16 @@ for (const row of results) {
     russiaGateState[fp(row.link)] = { ...row.probe, gateAlgorithmVersion: algorithmVersion };
   }
 }
-await fs.writeFile(stateFile, `${JSON.stringify({ ...state, russiaGate: russiaGateState }, null, 2)}\n`, "utf8");
+const { state: compactedState, beforeCount, retainedCount, removedExpired, removedInvalid, removedOverflow } =
+  pruneRussiaGateState(
+    { ...state, russiaGate: russiaGateState },
+    { now: Date.now() },
+  );
+await fs.writeFile(stateFile, `${JSON.stringify(compactedState, null, 2)}\n`, "utf8");
+console.log(
+  `RUSSIA GATE STATE RETENTION: ${beforeCount} -> ${retainedCount} entries; ` +
+  `${removedExpired} expired, ${removedInvalid} invalid, ${removedOverflow} over limit.`,
+);
 
 const nodes = [...new Set(results.flatMap(r => Array.isArray(r.probe?.checkHost?.results) ? r.probe.checkHost.results.map(x => x.node) : []).filter(Boolean))];
 const report = {
